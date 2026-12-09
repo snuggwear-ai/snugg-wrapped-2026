@@ -9,8 +9,8 @@
 </head>
 <body style="margin: 0; background: #f8f8f8;">
 <!-- INÍCIO DO BLOCO HTML. Atributos de configuração de produção:
-     data-lead-endpoint: URL HTTPS que aceita POST JSON e só retorna 2xx após gravar o lead.
-     Se o destino for externo, permita por CORS as origens HTTPS aprovadas da loja e POST/OPTIONS.
+     O Recap usa /api/recap-lead quando a integração com Google Sheets estiver configurada no servidor.
+     data-lead-endpoint permite substituir o destino; use a mesma origem quando possível.
      Use submissionId como chave de idempotência. Preserve consentedAt e consentVersion no destino.
      data-terms-url: URL dos termos aprovados da campanha. Vazio usa o texto de teste do próprio quiz.
      Não adicione chaves privadas a este arquivo. -->
@@ -334,7 +334,7 @@
     <h2 id="sw-terms-title">Termos de uso do Snugg Recap</h2>
     <p>Suas respostas geram uma retrospectiva de corrida. Os números são estimativas baseadas nas faixas que você escolhe.</p>
     <p>Nesta versão local, seus dados ficam apenas nesta aba durante o uso do questionário.</p>
-    <p>A cidade informada é opcional e usada nesta aba para comparar distâncias em linha reta.
+    <p>A cidade informada é opcional e ajuda a comparar distâncias em linha reta.
       Coordenadas de <a href="https://github.com/kelvins/Municipios-Brasileiros" target="_blank" rel="noopener noreferrer">Municípios Brasileiros</a>
       e <a href="https://www.geonames.org/" target="_blank" rel="noopener noreferrer">GeoNames</a>
       (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a> para os destinos internacionais).</p>
@@ -394,7 +394,7 @@
       </fieldset>
       <label class="consent">
         <input id="sw-contact-consent" name="consent" type="checkbox" required>
-        <span>Li e aceito os <a id="sw-terms-link" href="#sw-terms-dialog">termos de uso</a> e a <a id="sw-privacy-link" target="_blank" rel="noopener noreferrer">política de privacidade</a> e autorizo a Snugg a falar comigo pelo WhatsApp sobre meu resultado, novidades e ofertas. Posso cancelar quando quiser.</span>
+        <span>Li e aceito os <a id="sw-terms-link" href="#sw-terms-dialog">termos de uso</a> e a <a id="sw-privacy-link" target="_blank" rel="noopener noreferrer">política de privacidade</a> e <span id="sw-storage-notice" hidden>autorizo a Snugg a armazenar meus dados e respostas do Recap e </span>autorizo a Snugg a falar comigo pelo WhatsApp sobre meu resultado, novidades e ofertas. Posso cancelar quando quiser.</span>
       </label>
       <p class="local-notice" id="sw-local-notice">Modo de teste. Seu contato fica nesta aba e nenhum dado é enviado.</p>
     </div>
@@ -1186,7 +1186,19 @@ SOFTWARE.
 
     const app = document.getElementById("snugg-wrapped");
     const byId = id => app.querySelector("#sw-" + id);
-    const leadEndpoint = app.dataset.leadEndpoint.trim();
+    let leadEndpoint = app.dataset.leadEndpoint.trim();
+    const candidateEndpoint = "/api/recap-lead";
+    let leadConfigUnavailable = false;
+    const leadConfig = !leadEndpoint && location.protocol === "https:"
+      ? fetch(candidateEndpoint, { credentials: "omit", signal: AbortSignal.timeout(6000) })
+          .then(response => {
+            if (response.status === 404) return { enabled: false };
+            if (!response.ok) throw new Error("Lead settings unavailable");
+            return response.json();
+          })
+          .then(config => { if (config?.enabled === true) leadEndpoint = candidateEndpoint; })
+          .catch(() => { leadConfigUnavailable = true; })
+      : Promise.resolve();
     const termsUrl = app.dataset.termsUrl.trim();
     const privacyUrl = app.dataset.privacyUrl.trim();
     // Question indices stay stable for scoring, independent of display order.
@@ -1429,7 +1441,12 @@ SOFTWARE.
       byId("contact-phone").value = state.draft?.phone ?? "";
       setupCityField();
       byId("contact-consent").checked = state.draft?.consent ?? false;
-      byId("local-notice").hidden = Boolean(leadEndpoint);
+      const notice = byId("local-notice");
+      const storageNotice = byId("storage-notice");
+      leadConfig.then(() => {
+        notice.hidden = Boolean(leadEndpoint);
+        storageNotice.hidden = !leadEndpoint;
+      });
       byId("privacy-link").href = privacyUrl;
       const terms = byId("terms-link");
       if (termsUrl) {
@@ -1441,7 +1458,7 @@ SOFTWARE.
           event.preventDefault();
           const dialog = byId("terms-dialog");
           if (leadEndpoint) dialog.querySelector("p:nth-of-type(2)").textContent =
-            "Com seu aceite, a Snugg poderá falar com você pelo WhatsApp sobre seu resultado, novidades e ofertas. Você pode cancelar quando quiser.";
+            "Com seu aceite, a Snugg registra seus dados e respostas do Recap e pode falar com você pelo WhatsApp sobre seu resultado, novidades e ofertas. Você pode cancelar o contato quando quiser.";
           dialog.showModal();
         });
       }
@@ -1489,7 +1506,7 @@ SOFTWARE.
       };
     }
 
-    async function submitLead(contact) {
+    async function submitLead(contact, gender, city) {
       // Endpoint opcional: aceite POST JSON e trate submissionId como chave de idempotência.
       // Em outro domínio, permita via CORS somente a origem publicada do quiz.
       if (!leadEndpoint) return;
@@ -1497,9 +1514,17 @@ SOFTWARE.
       if (url.protocol !== "https:" || url.username || url.password) {
         throw new Error("Lead endpoint must use HTTPS");
       }
+      const recap = calculate(state.answers, gender, city);
       const data = {
-        campaign: "snugg-wrapped-2026", ...contact, targetRace: state.target || null,
-        club: resolveClub(state.answers), consentVersion: "snugg-wrapped-2026-v1"
+        campaign: "snugg-wrapped-2026", ...contact,
+        city: city?.[0] ?? null, uf: city?.[1] ?? null,
+        targetRace: state.target || null,
+        answers: questionOrder.map(index => ({
+          id: index + 1,
+          choices: state.answers[index].map(choice => questions[index].options[choice][0])
+        })),
+        club: recap.club, athlete: recap.matches[0].name, affinity: recap.matches[0].percent,
+        consentVersion: "snugg-recap-2026-sheets-v1"
       };
       const fingerprint = JSON.stringify(data);
       if (state.pendingSubmission?.fingerprint !== fingerprint) {
@@ -1514,7 +1539,7 @@ SOFTWARE.
         method: "POST", credentials: "omit",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...data, consentedAt: date, submissionId: id }),
-        signal: AbortSignal.timeout(10000)
+        signal: AbortSignal.timeout(20000)
       });
       if (!response.ok) throw new Error("Lead submission failed");
     }
@@ -1543,10 +1568,11 @@ SOFTWARE.
       controls.forEach(control => { control.disabled = true; });
       byId("next-label").textContent = leadEndpoint ? "Preparando…" : "Ver meu Recap";
       try {
-        await submitLead(contact);
+        await leadConfig;
+        if (leadConfigUnavailable) throw new Error("Lead settings unavailable");
+        await submitLead(contact, gender, city);
         // Para refazer, basta guardar em memória os dados usados no resultado.
         state.contact = { name, gender, city };
-        state.draft = null;
         state.pendingSubmission = null;
       } catch {
         error("Não foi possível registrar seu contato agora. Tente de novo.");
@@ -1582,6 +1608,8 @@ SOFTWARE.
       reset.addEventListener("click", () => {
         state.answers = questions.map(() => []);
         state.target = "";
+        state.contact = null;
+        if (state.draft) state.draft.consent = false;
         result.replaceChildren();
         result.hidden = true;
         quiz.hidden = false;
